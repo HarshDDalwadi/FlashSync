@@ -12,19 +12,30 @@ import (
 )
 
 type Message struct {
-	Type    string
-	Payload string
-	Data    []byte
-	Offset  int64
-	List    []string
+	Type     string
+	Payload  string
+	Data     []byte
+	Offset   int64
+	Children []string
 }
 
+// Global State
 var CurrentFile string
 var LookupTable map[string]int64
+var LocalRoot *merkle.Node
+var NodeMap map[string]*merkle.Node
 
-func StartServer(port string, filepath string, table map[string]int64) {
-	CurrentFile = filepath
+// UpdateLocalState refreshes the global state when the file changes
+func UpdateLocalState(root *merkle.Node, table map[string]int64) {
+	LocalRoot = root
 	LookupTable = table
+	NodeMap = make(map[string]*merkle.Node)
+	buildNodeMap(root)
+}
+
+func StartServer(port string, filepath string, table map[string]int64, root *merkle.Node) {
+	CurrentFile = filepath
+	UpdateLocalState(root, table)
 
 	listener, err := net.Listen("tcp", ":"+port)
 	if err != nil {
@@ -32,7 +43,7 @@ func StartServer(port string, filepath string, table map[string]int64) {
 		return
 	}
 
-	fmt.Printf("[TCP] Listening on %s...\n", port)
+	fmt.Printf("[TCP] Listening on %s (Merkle Sync Enabled)...\n", port)
 
 	for {
 		conn, err := listener.Accept()
@@ -42,13 +53,19 @@ func StartServer(port string, filepath string, table map[string]int64) {
 
 		ip := conn.RemoteAddr().(*net.TCPAddr).IP.String()
 		Manager.Add(ip, conn)
-
-		// Run handler in background
 		go HandleConn(conn)
 	}
 }
 
-// Exported with Capital 'H' so main.go can use it
+func buildNodeMap(n *merkle.Node) {
+	if n == nil {
+		return
+	}
+	NodeMap[n.Hash] = n
+	buildNodeMap(n.Left)
+	buildNodeMap(n.Right)
+}
+
 func HandleConn(conn net.Conn) {
 	defer func() {
 		ip := conn.RemoteAddr().(*net.TCPAddr).IP.String()
@@ -63,51 +80,71 @@ func HandleConn(conn net.Conn) {
 		err := decoder.Decode(&msg)
 		if err != nil {
 			if err != io.EOF {
-				fmt.Printf("[TCP] Decode Error: %v\n", err)
+				fmt.Printf("[TCP] Error: %v\n", err)
 			}
 			return
 		}
 
 		switch msg.Type {
-		case "HELLO":
-			fmt.Printf("[Sync] Connected. Peer Root: %s\n", msg.Payload[:6])
-		case "ANNOUNCE":
-			fmt.Printf("[Sync] Update detected! Root: %s. Requesting list...\n", msg.Payload[:6])
-			sendMsg(conn, Message{Type: "GET_LIST"})
-		case "GET_LIST":
-			sendHashList(conn)
-		case "HASH_LIST":
-			downloadMissingChunks(conn, msg.List)
+
+		case "HELLO", "ANNOUNCE":
+			fmt.Printf("[Sync] Peer Root: %s. Checking...\n", msg.Payload[:6])
+			checkHash(conn, msg.Payload)
+
+		case "GET_CHILDREN":
+			handleGetChildren(conn, msg.Payload)
+
+		case "CHILDREN":
+			handleChildrenReply(conn, msg.Children)
+
 		case "REQUEST":
 			sendChunk(conn, msg.Payload)
+
 		case "CHUNK":
 			receiveChunk(msg.Payload, msg.Data, msg.Offset)
 		}
 	}
 }
 
+func checkHash(conn net.Conn, hash string) {
+	if _, exists := NodeMap[hash]; exists {
+		return
+	}
+	sendMsg(conn, Message{Type: "GET_CHILDREN", Payload: hash})
+}
+
+func handleChildrenReply(conn net.Conn, children []string) {
+	for _, childHash := range children {
+		checkHash(conn, childHash)
+	}
+}
+
+func handleGetChildren(conn net.Conn, hash string) {
+	node, exists := NodeMap[hash]
+	if !exists {
+		return
+	}
+
+	// Optimization: If leaf, send data directly
+	if node.Left == nil && node.Right == nil {
+		fmt.Printf("[Sync] Peer needs leaf %s. Sending data.\n", hash[:6])
+		sendChunk(conn, hash)
+		return
+	}
+
+	var children []string
+	if node.Left != nil {
+		children = append(children, node.Left.Hash)
+	}
+	if node.Right != nil {
+		children = append(children, node.Right.Hash)
+	}
+
+	sendMsg(conn, Message{Type: "CHILDREN", Children: children})
+}
+
 func sendMsg(conn net.Conn, msg Message) {
 	json.NewEncoder(conn).Encode(msg)
-}
-
-func sendHashList(conn net.Conn) {
-	var list []string
-	for hash := range LookupTable {
-		list = append(list, hash)
-	}
-	sendMsg(conn, Message{Type: "HASH_LIST", List: list})
-	fmt.Println("[Upload] Sent hash list.")
-}
-
-func downloadMissingChunks(conn net.Conn, remoteHashes []string) {
-	needed := 0
-	for _, hash := range remoteHashes {
-		if _, exists := LookupTable[hash]; !exists {
-			sendMsg(conn, Message{Type: "REQUEST", Payload: hash})
-			needed++
-		}
-	}
-	fmt.Printf("[Sync] Requesting %d missing chunks...\n", needed)
 }
 
 func sendChunk(conn net.Conn, hash string) {
@@ -115,48 +152,36 @@ func sendChunk(conn net.Conn, hash string) {
 	if !exists {
 		return
 	}
-
 	file, _ := os.Open(CurrentFile)
 	defer file.Close()
-
 	file.Seek(offset, 0)
 	buf := make([]byte, merkle.BlockSize)
 	n, _ := file.Read(buf)
-
-	sendMsg(conn, Message{
-		Type:    "CHUNK",
-		Payload: hash,
-		Data:    buf[:n],
-		Offset:  offset,
-	})
+	sendMsg(conn, Message{Type: "CHUNK", Payload: hash, Data: buf[:n], Offset: offset})
 	fmt.Printf("[Upload] Sent chunk %s\n", hash[:6])
 }
 
 func receiveChunk(hash string, data []byte, offset int64) {
-	// Verify
 	h := sha256.Sum256(data)
 	if hex.EncodeToString(h[:]) != hash {
-		fmt.Println("[Error] Corrupt chunk!")
 		return
 	}
 
-	// Write
-	file, err := os.OpenFile(CurrentFile, os.O_RDWR|os.O_CREATE, 0644)
-	if err != nil {
-		return
-	}
+	file, _ := os.OpenFile(CurrentFile, os.O_RDWR|os.O_CREATE, 0644)
 	defer file.Close()
-
 	file.Seek(offset, 0)
 	file.Write(data)
 
-	// Update local state
 	if LookupTable == nil {
 		LookupTable = make(map[string]int64)
 	}
 	LookupTable[hash] = offset
+	if NodeMap == nil {
+		NodeMap = make(map[string]*merkle.Node)
+	}
+	NodeMap[hash] = &merkle.Node{Hash: hash}
 
-	fmt.Printf("[Download] Wrote chunk to offset %d\n", offset)
+	fmt.Printf("[Download] Wrote chunk %s\n", hash[:6])
 }
 
 func SendHello(conn net.Conn, myRoot string) {

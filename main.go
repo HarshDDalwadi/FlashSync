@@ -35,7 +35,7 @@ func main() {
 	fmt.Printf("Current Root: %s\n", root.Hash[:6])
 
 	// Start Server
-	go p2p.StartServer(*port, *file, lookup)
+	go p2p.StartServer(*port, *file, lookup, root)
 
 	// Start Watcher
 	go startFileWatcher(*file)
@@ -69,7 +69,7 @@ func connectToPeer(address string, myRoot string) {
 	p2p.Manager.Add(address, conn)
 	p2p.SendHello(conn, myRoot)
 
-	// FIX: Start listening for replies from this peer!
+	// Listen for replies
 	go p2p.HandleConn(conn)
 }
 
@@ -89,7 +89,10 @@ func startFileWatcher(path string) {
 				time.Sleep(100 * time.Millisecond) // Debounce
 
 				newRoot, newLookup, _ := merkle.NewTreeFromFile(path)
-				p2p.LookupTable = newLookup // Update Global State
+
+				// CRITICAL FIX: Update global state so we can serve the new chunks
+				p2p.UpdateLocalState(newRoot, newLookup)
+
 				p2p.Manager.BroadcastRoot(newRoot.Hash)
 			}
 		case err := <-watcher.Errors:
